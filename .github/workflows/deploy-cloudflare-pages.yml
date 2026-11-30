@@ -1,0 +1,299 @@
+name: Reusable - Build & Deploy to Cloudflare Pages
+
+on:
+  workflow_call:
+    inputs:
+      project_name:
+        description: 'Cloudflare Pages project name (defaults to caller repository name)'
+        required: false
+        type: string
+        default: ''
+      build_dir:
+        description: 'Output directory to publish relative to working_directory (e.g. dist, build, out, .)'
+        required: false
+        type: string
+        default: 'dist'
+      working_directory:
+        description: 'Working directory for monorepos (defaults to repository root)'
+        required: false
+        type: string
+        default: '.'
+      node_version:
+        description: 'Node.js version'
+        required: false
+        type: string
+        default: '22'
+      package_manager:
+        description: 'Package manager: auto, npm, pnpm, yarn, or none (static site without build)'
+        required: false
+        type: string
+        default: 'auto'
+      build_command:
+        description: 'Custom build command (auto-runs package.json "build" script if empty)'
+        required: false
+        type: string
+        default: ''
+      run_tests:
+        description: 'Run package.json "test" script if present'
+        required: false
+        type: boolean
+        default: true
+      run_lint:
+        description: 'Run package.json "lint" script if present'
+        required: false
+        type: boolean
+        default: true
+      run_typecheck:
+        description: 'Run typecheck script or tsc --noEmit if tsconfig.json exists'
+        required: false
+        type: boolean
+        default: true
+      production_branch:
+        description: 'Cloudflare Pages production branch (defaults to repository default branch)'
+        required: false
+        type: string
+        default: ''
+      deploy:
+        description: 'Deploy to Cloudflare Pages on push / workflow_dispatch (always skipped on pull_request)'
+        required: false
+        type: boolean
+        default: true
+    secrets:
+      CLOUDFLARE_API_TOKEN:
+        description: 'Cloudflare API token (Account > Cloudflare Pages > Edit)'
+        required: false
+      CLOUDFLARE_ACCOUNT_ID:
+        description: 'Cloudflare Account ID'
+        required: false
+
+jobs:
+  build-and-test:
+    name: Verify & Build
+    runs-on: ubuntu-latest
+    outputs:
+      project_name: ${{ steps.detect.outputs.project_name }}
+      branch_name: ${{ steps.detect.outputs.branch_name }}
+      publish_path: ${{ steps.detect.outputs.publish_path }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ inputs.node_version }}
+
+      - name: Detect project configuration
+        id: detect
+        shell: bash
+        env:
+          INPUT_PROJECT_NAME: ${{ inputs.project_name }}
+          INPUT_BUILD_DIR: ${{ inputs.build_dir }}
+          INPUT_WORK_DIR: ${{ inputs.working_directory }}
+          INPUT_PM: ${{ inputs.package_manager }}
+          INPUT_BRANCH: ${{ inputs.production_branch }}
+          REPO_NAME: ${{ github.event.repository.name }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+
+          WORK_DIR="${INPUT_WORK_DIR:-.}"
+          if [ ! -d "$WORK_DIR" ]; then
+            echo "::error::working_directory '$WORK_DIR' が見つかりません。"
+            exit 1
+          fi
+
+          # Resolve Cloudflare Pages project name (lowercase)
+          RAW_PROJECT="${INPUT_PROJECT_NAME:-$REPO_NAME}"
+          PROJECT_NAME="$(printf '%s' "$RAW_PROJECT" | tr '[:upper:]' '[:lower:]' | tr '_' '-')"
+
+          # Resolve production branch
+          BRANCH_NAME="${INPUT_BRANCH:-${DEFAULT_BRANCH:-main}}"
+
+          # Resolve publish path relative to repo root
+          if [ "$WORK_DIR" = "." ] || [ "$WORK_DIR" = "./" ]; then
+            PUBLISH_PATH="${INPUT_BUILD_DIR:-dist}"
+          else
+            CLEAN_WORK="${WORK_DIR%/}"
+            CLEAN_BUILD="${INPUT_BUILD_DIR#./}"
+            PUBLISH_PATH="${CLEAN_WORK}/${CLEAN_BUILD}"
+          fi
+
+          # Detect package manager
+          PM="$INPUT_PM"
+          if [ "$PM" = "auto" ]; then
+            if [ ! -f "$WORK_DIR/package.json" ]; then
+              PM="none"
+            elif [ -f "$WORK_DIR/pnpm-lock.yaml" ]; then
+              PM="pnpm"
+            elif [ -f "$WORK_DIR/yarn.lock" ]; then
+              PM="yarn"
+            else
+              PM="npm"
+            fi
+          fi
+
+          # Inspect package.json scripts & tsconfig.json
+          HAS_BUILD="false"
+          HAS_TEST="false"
+          HAS_LINT="false"
+          HAS_TYPECHECK="false"
+          HAS_TSCONFIG="false"
+
+          if [ -f "$WORK_DIR/package.json" ]; then
+            eval "$(WORK_DIR="$WORK_DIR" node -e '
+              const fs = require("fs");
+              const path = require("path");
+              const pkg = JSON.parse(fs.readFileSync(path.join(process.env.WORK_DIR, "package.json"), "utf8"));
+              const s = pkg.scripts || {};
+              const out = {
+                HAS_BUILD: Boolean(s.build),
+                HAS_TEST: Boolean(s.test),
+                HAS_LINT: Boolean(s.lint),
+                HAS_TYPECHECK: Boolean(s.typecheck),
+                HAS_TSCONFIG: fs.existsSync(path.join(process.env.WORK_DIR, "tsconfig.json")),
+              };
+              for (const [k, v] of Object.entries(out)) {
+                console.log(`${k}="${v}"`);
+              }
+            ')"
+          fi
+
+          {
+            echo "project_name=$PROJECT_NAME"
+            echo "branch_name=$BRANCH_NAME"
+            echo "publish_path=$PUBLISH_PATH"
+            echo "pm=$PM"
+            echo "has_build=$HAS_BUILD"
+            echo "has_test=$HAS_TEST"
+            echo "has_lint=$HAS_LINT"
+            echo "has_typecheck=$HAS_TYPECHECK"
+            echo "has_tsconfig=$HAS_TSCONFIG"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "Detected: pm=$PM, project=$PROJECT_NAME, branch=$BRANCH_NAME, publish=$PUBLISH_PATH"
+
+      - name: Enable Corepack (pnpm / yarn)
+        if: steps.detect.outputs.pm == 'pnpm' || steps.detect.outputs.pm == 'yarn'
+        run: corepack enable
+
+      - name: Install dependencies
+        if: steps.detect.outputs.pm != 'none'
+        working-directory: ${{ inputs.working_directory }}
+        env:
+          PM: ${{ steps.detect.outputs.pm }}
+        run: |
+          set -euo pipefail
+          case "$PM" in
+            npm)
+              if [ -f package-lock.json ]; then
+                npm ci
+              else
+                npm install
+              fi
+              ;;
+            pnpm)
+              pnpm install --frozen-lockfile || pnpm install
+              ;;
+            yarn)
+              yarn install --frozen-lockfile || yarn install
+              ;;
+            *)
+              echo "::error::Unsupported package_manager: $PM"
+              exit 1
+              ;;
+          esac
+
+      - name: Type check
+        if: inputs.run_typecheck && steps.detect.outputs.pm != 'none' && (steps.detect.outputs.has_typecheck == 'true' || steps.detect.outputs.has_tsconfig == 'true')
+        working-directory: ${{ inputs.working_directory }}
+        env:
+          PM: ${{ steps.detect.outputs.pm }}
+          HAS_TYPECHECK: ${{ steps.detect.outputs.has_typecheck }}
+        run: |
+          set -euo pipefail
+          if [ "$HAS_TYPECHECK" = "true" ]; then
+            "$PM" run typecheck
+          else
+            npx --no-install tsc --noEmit
+          fi
+
+      - name: Run unit tests
+        if: inputs.run_tests && steps.detect.outputs.pm != 'none' && steps.detect.outputs.has_test == 'true'
+        working-directory: ${{ inputs.working_directory }}
+        env:
+          CI: 'true'
+          PM: ${{ steps.detect.outputs.pm }}
+        run: |
+          set -euo pipefail
+          "$PM" test
+
+      - name: Lint
+        if: inputs.run_lint && steps.detect.outputs.pm != 'none' && steps.detect.outputs.has_lint == 'true'
+        working-directory: ${{ inputs.working_directory }}
+        env:
+          PM: ${{ steps.detect.outputs.pm }}
+        run: |
+          set -euo pipefail
+          "$PM" run lint
+
+      - name: Build
+        if: inputs.build_command != '' || (steps.detect.outputs.pm != 'none' && steps.detect.outputs.has_build == 'true')
+        working-directory: ${{ inputs.working_directory }}
+        env:
+          PM: ${{ steps.detect.outputs.pm }}
+          BUILD_CMD: ${{ inputs.build_command }}
+        run: |
+          set -euo pipefail
+          if [ -n "$BUILD_CMD" ]; then
+            bash -c "$BUILD_CMD"
+          else
+            "$PM" run build
+          fi
+
+      - name: Verify publish directory exists
+        env:
+          PUBLISH_PATH: ${{ steps.detect.outputs.publish_path }}
+        run: |
+          if [ ! -d "$PUBLISH_PATH" ]; then
+            echo "::error::出力ディレクトリ '$PUBLISH_PATH' が見つかりません。build_dir 設定を確認してください。"
+            exit 1
+          fi
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: cloudflare-pages-dist
+          path: ${{ steps.detect.outputs.publish_path }}
+          retention-days: 1
+
+  deploy:
+    name: Deploy to Cloudflare Pages
+    needs: build-and-test
+    if: inputs.deploy && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Download build artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: cloudflare-pages-dist
+          path: dist-artifact
+
+      - name: Validate Cloudflare secrets
+        env:
+          CF_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CF_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          if [ -z "$CF_API_TOKEN" ] || [ -z "$CF_ACCOUNT_ID" ]; then
+            echo "::error::CLOUDFLARE_API_TOKEN または CLOUDFLARE_ACCOUNT_ID が GitHub Secrets に未設定です。Settings > Secrets and variables > Actions から設定してください。"
+            exit 1
+          fi
+
+      - name: Publish to Cloudflare Pages
+        uses: cloudflare/wrangler-action@v3
+        with:
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          command: pages deploy dist-artifact --project-name=${{ needs.build-and-test.outputs.project_name }} --branch=${{ needs.build-and-test.outputs.branch_name }}
