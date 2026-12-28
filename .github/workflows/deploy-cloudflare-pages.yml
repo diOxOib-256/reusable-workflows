@@ -68,7 +68,7 @@ on:
 
 jobs:
   build-and-test:
-    name: Verify & Build
+    name: Verify, Build & Deploy
     runs-on: ubuntu-latest
     outputs:
       project_name: ${{ steps.detect.outputs.project_name }}
@@ -261,27 +261,8 @@ jobs:
             exit 1
           fi
 
-      - name: Upload build artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: cloudflare-pages-dist
-          path: ${{ steps.detect.outputs.publish_path }}
-          retention-days: 1
-
-  deploy:
-    name: Deploy to Cloudflare Pages
-    needs: build-and-test
-    if: inputs.deploy && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
-    runs-on: ubuntu-latest
-
-    steps:
-      - name: Download build artifact
-        uses: actions/download-artifact@v4
-        with:
-          name: cloudflare-pages-dist
-          path: dist-artifact
-
       - name: Validate Cloudflare secrets
+        if: inputs.deploy && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
         env:
           CF_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CF_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
@@ -292,8 +273,9 @@ jobs:
           fi
 
       - name: Publish to Cloudflare Pages
+        if: inputs.deploy && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
         uses: cloudflare/wrangler-action@v3
         with:
           apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-          command: pages deploy dist-artifact --project-name=${{ needs.build-and-test.outputs.project_name }} --branch=${{ needs.build-and-test.outputs.branch_name }}
+          command: pages deploy ${{ steps.detect.outputs.publish_path }} --project-name=${{ steps.detect.outputs.project_name }} --branch=${{ steps.detect.outputs.branch_name }}
